@@ -70,7 +70,7 @@ def live(tmp_path, monkeypatch, banco):
     pasta = tmp_path / "outputs" / "2026-11-22_x"
     pasta.mkdir(parents=True)
     (pasta / "transcricao.txt").write_text(TRANSCR, encoding="utf-8")
-    msgs = _Msgs(json.dumps({"passa": True, "temas": ["racha no PL", "prisão de X"], "minutos": 30,
+    msgs = _Msgs(json.dumps({"temas": ["racha no PL", "prisão de X"], "minutos": 30,
                              "motivo": "tem racha"}))
     monkeypatch.setattr(_politica, "_cliente", lambda: SimpleNamespace(messages=msgs))
     return pasta, msgs
