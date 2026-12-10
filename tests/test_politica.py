@@ -13,7 +13,7 @@ import pytest
 
 import _custo
 import _politica
-from test_curador import _item, cu, raiz  # noqa: F401
+from test_curador import _av, _item, cu, raiz, rodada  # noqa: F401
 
 RAIZ = Path(__file__).parent.parent
 SCRIPTS = RAIZ / "scripts"
@@ -70,7 +70,7 @@ def live(tmp_path, monkeypatch, banco):
     pasta = tmp_path / "outputs" / "2026-11-22_x"
     pasta.mkdir(parents=True)
     (pasta / "transcricao.txt").write_text(TRANSCR, encoding="utf-8")
-    msgs = _Msgs(json.dumps({"passa": True, "temas": ["racha no PL"], "minutos": 30,
+    msgs = _Msgs(json.dumps({"passa": True, "temas": ["racha no PL", "prisão de X"], "minutos": 30,
                              "motivo": "tem racha"}))
     monkeypatch.setattr(_politica, "_cliente", lambda: SimpleNamespace(messages=msgs))
     return pasta, msgs
@@ -79,7 +79,7 @@ def live(tmp_path, monkeypatch, banco):
 def test_checar_grava_json_e_registra_evento_llm(live, banco):
     pasta, msgs = live
     v = _politica.checar("x", pasta)
-    assert v["passa"] is True and v["temas"] == ["racha no PL"] and v["minutos"] == 30
+    assert v["passa"] is True and v["temas"] == ["racha no PL", "prisão de X"] and v["minutos"] == 30
     assert json.loads((pasta / "politica.json").read_text(encoding="utf-8"))["passa"] is True
     ev = banco("SELECT * FROM eventos WHERE etapa='03_politica'")
     assert len(ev) == 1 and ev[0]["status"] == "llm" and ev[0]["agente"] == "curador"
@@ -127,35 +127,67 @@ def test_duracao_min_e_o_ultimo_minuto_com_fala():
     assert _politica.duracao_min("[00:00:05] a\n[02:41:10] Speaker 1: b\n[01:00:00] c\n") == 161
 
 
-def test_decidir_modelo_passa_com_poucos_minutos_reprova():
-    v = _politica.decidir({"passa": True, "temas": ["x"], "minutos": 25, "motivo": "tem"}, 162)
-    assert v["passa"] is False and v["duracao_min"] == 162 and v["minutos"] == 25
-    assert "só ~25 de 162 min" in v["motivo"] and "mínimo 65" in v["motivo"]
+def test_decidir_poucos_minutos_reprova_mesmo_com_modelo_dizendo_passa():
+    v = _politica.decidir({"passa": True, "temas": ["x", "y"], "minutos": 10, "motivo": "tem"}, 162)
+    assert v["passa"] is False and v["duracao_min"] == 162 and v["minutos"] == 10
+    assert "só ~10 de 162 min" in v["motivo"] and "mínimo 20" in v["motivo"]
     assert v["motivo"].endswith(": tem")
 
 
-def test_decidir_modelo_passa_com_minutos_suficientes_passa():
-    v = _politica.decidir({"passa": True, "temas": ["x"], "minutos": 70, "motivo": "tem"}, 162)
+def test_decidir_minutos_e_temas_suficientes_passa_sem_olhar_fracao():
+    v = _politica.decidir({"temas": ["x", "y"], "minutos": 25, "motivo": "tem"}, 300)
     assert v["passa"] is True and v["motivo"] == "tem"
 
 
-def test_decidir_live_curta_usa_piso_de_15_minutos():
-    assert _politica.decidir({"passa": True, "minutos": 14}, 20)["passa"] is False
-    assert _politica.decidir({"passa": True, "minutos": 15}, 20)["passa"] is True
+def test_decidir_piso_de_20_minutos():
+    t = ["a", "b"]
+    assert _politica.decidir({"temas": t, "minutos": 19}, 30)["passa"] is False
+    assert _politica.decidir({"temas": t, "minutos": 20}, 30)["passa"] is True
 
 
-def test_decidir_modelo_nao_passa_reprova_e_mantem_motivo():
-    v = _politica.decidir({"passa": False, "temas": [], "minutos": 100, "motivo": "variedades"}, 120)
-    assert v["passa"] is False and v["motivo"] == "variedades"
+def test_decidir_poucos_temas_reprova_e_mantem_motivo():
+    v = _politica.decidir({"temas": ["a", " ", ""], "minutos": 90, "motivo": "variedades"}, 120)
+    assert v["passa"] is False and v["temas"] == ["a"]
+    assert v["motivo"] == "só 1 tema(s) que rende(m) corte (mínimo 2): variedades"
 
 
-def test_checar_reprova_pelo_codigo_com_minutos_incoerentes_com_a_duracao(live):
+def test_decidir_ignora_passa_do_modelo():
+    v = _politica.decidir({"passa": True, "temas": [], "minutos": 100, "motivo": "variedades"}, 120)
+    assert v["passa"] is False and v["motivo"].endswith(": variedades")
+    assert "passa" not in _politica.SCHEMA["properties"]
+
+
+def test_checar_reprova_pelo_codigo_com_poucos_minutos(live):
     pasta, msgs = live
-    (pasta / "transcricao.txt").write_text(
-        "[00:00:01] Speaker 1: oi\n[02:00:00] Speaker 1: tchau\n", encoding="utf-8")
-    v = _politica.checar("x", pasta)       # modelo diz passa com 30 min de 120
-    assert v["passa"] is False and v["duracao_min"] == 120
+    msgs.texto = json.dumps({"temas": ["a", "b"], "minutos": 5, "motivo": "pouco"})
+    v = _politica.checar("x", pasta)
+    assert v["passa"] is False and "mínimo 20" in v["motivo"]
     assert _politica.ler(pasta)["passa"] is False
+
+
+def test_checar_resposta_cortada_levanta_sem_gravar(live):
+    pasta, msgs = live
+    msgs.stop = "max_tokens"
+    msgs.texto = '{"temas": ["a", "b'          # JSON truncado
+    with pytest.raises(RuntimeError, match="max_tokens"):
+        _politica.checar("x", pasta)
+    assert not (pasta / "politica.json").exists()
+    assert msgs.kw["max_tokens"] == _politica.MAX_TOKENS
+
+
+def test_checar_sem_bloco_de_texto_levanta_sem_gravar(live, monkeypatch):
+    pasta, _ = live
+
+    class SemTexto:
+        def create(self, **kw):
+            return SimpleNamespace(
+                model="claude-haiku-5-5", stop_reason="end_turn", content=[],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=0,
+                                      cache_creation_input_tokens=0, cache_read_input_tokens=0))
+    monkeypatch.setattr(_politica, "_cliente", lambda: SimpleNamespace(messages=SemTexto()))
+    with pytest.raises(RuntimeError, match="sem veredito"):
+        _politica.checar("x", pasta)
+    assert not (pasta / "politica.json").exists()
 
 
 def test_ler_sem_arquivo_ou_invalido(tmp_path):
@@ -335,3 +367,39 @@ def test_03_so_roda_o_portao_no_caminho_pago_e_respeita_sem_portao():
     assert '"--sem-portao" in sys.argv' in fonte
     assert fonte.index("_politica.checar") > fonte.index('if acao == "reaproveitar"')
     assert "sys.exit(_politica.EXIT_SEM_POLITICA)" in fonte
+
+
+# -- Curador: resumo e rede de segurança com sem_politica ---------------------
+
+def test_resumo_com_processado_sem_politica_nao_quebra_e_lista_na_secao(raiz):
+    proc = [{"stem": "a", "titulo": "Live A", "canal": "Renan", "ok": False, "aprovados": 0,
+             "publicacao": None, "avisos": [], "sem_politica": "só ~5 de 90 min são política"},
+            {"stem": "b", "titulo": "Live B", "canal": "Kim", "ok": False, "aprovados": 0,
+             "publicacao": None, "avisos": [], "erro": "pipeline.py falhou"}]
+    rod = {"quando": "2026-12-10T09:00:00", "custo": 0.0, "escolhidos": [], "fila": [],
+           "recusados": [], "processados": proc}
+    texto = cu.escrever_resumo(rod)
+    assert "## Barradas no portão de política" in texto
+    assert "- Renan: Live A — só ~5 de 90 min são política" in texto
+    assert "## Falhas" in texto and "- b: pipeline.py falhou" in texto
+    assert "- a:" not in texto                 # barrada não aparece como falha
+    sem_erro = {**rod, "processados": proc[:1]}
+    assert "## Falhas" not in cu.escrever_resumo(sem_erro)
+
+
+def test_rede_de_seguranca_com_sem_politica_diz_que_o_portao_barrou(raiz, rodada, monkeypatch):
+    from test_curador_sugerir import _modo
+    _modo(raiz, "sugerir")
+    rodada["estoque"] = {"longos": 0, "shorts": 0, "dias": 0.0}
+    rodada["listar"] = {"renan": [_item("a", "Live Alfa")]}
+    rodada["avaliacoes"] = {"a": _av(True, 6)}
+
+    def processar(item):
+        return {"stem": item["stem"], "titulo": item["titulo"], "canal": item["canal"],
+                "ok": False, "aprovados": 0, "publicacao": None, "avisos": [],
+                "sem_politica": "papo de futebol"}
+    monkeypatch.setattr(cu, "processar", processar)
+    cu.main([])
+    resumo = cu.RESUMO.read_text(encoding="utf-8")
+    assert "(mas o portão barrou: papo de futebol)" in resumo
+    assert "Barradas no portão de política" in resumo
