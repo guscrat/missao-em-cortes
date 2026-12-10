@@ -978,10 +978,15 @@ def escrever_resumo(rodada: dict) -> str:
         linhas += [f"- {p['canal']}: {p['titulo']} (veja o revisao.json de {p['stem']})"
                    for p in zerados]
         linhas.append("")
-    falhas = [p for p in rodada["processados"] if not p["ok"]]
+    barradas = [p for p in rodada["processados"] if "sem_politica" in p]
+    if barradas:
+        linhas.append("## Barradas no portão de política (só centavos)")
+        linhas += [f"- {p['canal']}: {p['titulo']} — {p['sem_politica']}" for p in barradas]
+        linhas.append("")
+    falhas = [p for p in rodada["processados"] if not p["ok"] and "sem_politica" not in p]
     if falhas:
         linhas.append("## Falhas")
-        linhas += [f"- {p['stem']}: {p['erro']}" for p in falhas]
+        linhas += [f"- {p['stem']}: {p.get('erro') or 'falhou'}" for p in falhas]
         linhas.append("")
     if sugerir:
         novas = {x["url"] for x in rodada["fila"]}
@@ -1207,7 +1212,8 @@ def pedir(cfg: dict, video_id: str) -> int:
         codigo = 0 if all(p["ok"] for p in rodada["processados"]) else 1
         for p in rodada["processados"]:
             print(f"{'ok' if p['ok'] else 'FALHOU'} · {p['stem']}: "
-                  + (f"{p['aprovados']} corte(s) pronto(s)" if p["ok"] else p.get("erro", "")))
+                  + (f"{p['aprovados']} corte(s) pronto(s)" if p["ok"]
+                     else p.get("erro") or p.get("sem_politica", "")))
         return codigo
     finally:
         encerrar_progresso(codigo)
@@ -1520,7 +1526,10 @@ def _rodada(cfg: dict, dry_run: bool, sem_pipeline: bool, forcar: bool) -> int:
         res = processar_escolhido(cfg, estado, vid, rodada, porque)
         if rede:
             rodada["rede"] = (f"processei \"{titulo}\" porque o canal ficaria sem vídeo amanhã"
-                              + ("" if res["ok"] else f" (mas falhou: {res.get('erro', '?')})"))
+                              + ("" if res["ok"] else
+                                 f" (mas o portão barrou: {res['sem_politica']})"
+                                 if "sem_politica" in res else
+                                 f" (mas falhou: {res.get('erro', '?')})"))
             evento(res["stem"], "curador_rede", "aviso", agente="curador",
                    mensagem=rodada["rede"][:300])
     if not sem_pipeline and not rodada.get("pulado"):
